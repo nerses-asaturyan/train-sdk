@@ -1,0 +1,843 @@
+diff --git a/crates/railgun-ts/sdk/lib.ts b/crates/railgun-ts/sdk/lib.ts
+index b7dc354..b6f58a6 100644
+--- a/crates/railgun-ts/sdk/lib.ts
++++ b/crates/railgun-ts/sdk/lib.ts
+@@ -4,11 +4,17 @@ export type { RailgunPlugin, RailgunPluginConfig, BundlerConfig } from "./plugin
+ export { createRailgunPlugin } from "./plugin.js";
+ 
+ let initPromise: Promise<void> | null = null;
++let loggingInitialized = false;
+ 
+ export async function ensureInitialized(wasmInput?: BufferSource | Response, logLevel?: LogLevel): Promise<void> {
+     if (!initPromise) initPromise = _init(wasmInput);
+     await initPromise;
+-    initLogging(logLevel ?? "Info");
++    // initLogging() calls tracing's set_global_default, which panics if run twice. Gate it so
++    // repeated ensureInitialized() calls (e.g. boot + createRailgunPlugin) don't re-init logging.
++    if (!loggingInitialized) {
++        loggingInitialized = true;
++        initLogging(logLevel ?? "Info");
++    }
+ }
+ 
+ async function _init(wasmInput?: BufferSource | Response): Promise<void> {
+diff --git a/crates/railgun-ts/sdk/plugin.ts b/crates/railgun-ts/sdk/plugin.ts
+index f325004..a5b3f86 100644
+--- a/crates/railgun-ts/sdk/plugin.ts
++++ b/crates/railgun-ts/sdk/plugin.ts
+@@ -87,14 +87,32 @@ export type RGBroadcaster = Broadcaster<RGPrivateOperation>;
+ 
+ 
+ export type RailgunPluginConfig = {
+-    /** Optional RPC call batch size when syncing (default: 10) */
++    /** Optional RPC `eth_getLogs` block-range batch size when syncing (default: 10).
++     *  For RPC-only chains (no subsquid, e.g. Arbitrum Sepolia) raise this (e.g. 10_000). */
+     rpcBatchSize?: number,
++    /** Optional delay (ms) between RPC sync batches (default: 1000). Lower it (e.g. 0–50)
++     *  for RPC-only chains to make a from-deployment sync feasible. */
++    rpcBatchDelayMs?: number,
+     /** Optional index for key derivation (default: 0) */
+     keyIndex?: number,
+-    /** Optional POI toggle (default: true) */
++    /** Optional POI toggle (default: true). POI requires a subsquid endpoint and is
++     *  automatically skipped on chains that don't have one. */
+     poi?: boolean,
++    /** Optional override for the UTXO scan start block. Defaults to the chain's contract
++     *  deploymentBlock. On RPC-only chains (no subsquid) a from-deployment scan over a public
++     *  RPC is infeasibly slow; set this to a recent block to scan only the relevant range.
++     *  NOTE: notes shielded before this block will not be discovered — only use when the
++     *  account has no earlier shielded history on this chain. */
++    syncFromBlock?: number,
+     /** Optional bundler config */
+-    bundler?: BundlerConfig
++    bundler?: BundlerConfig,
++    /** Optional ChainConfig for chains NOT baked into the WASM `chainConfig()` (e.g. self-hosted
++     *  testnet deployments like Linea Sepolia). When the WASM has no entry for the connected chain,
++     *  this is used instead. `chainConfig()` returns a plain JS object, so a JS-constructed config of
++     *  the same shape ({ id, railgunSmartWallet, unshieldFeeBps, relayAdaptContract, wrappedBaseToken,
++     *  deploymentBlock, poiStartBlock, subsquidEndpoint, poiEndpoint, listKeys }) is accepted by the
++     *  downstream WASM builders. Avoids a WASM rebuild to add a chain. */
++    chainConfigOverride?: ChainConfig
+ };
+ 
+ export type BundlerConfig = {
+@@ -120,24 +138,44 @@ export async function createRailgunPlugin(host: Host, config?: RailgunPluginConf
+ 
+     console.log("Fetching chain config");
+     const chainId = await host.provider.getChainId();
+-    const chain = chainConfig(chainId);
++    // Prefer the WASM-baked chainConfig; fall back to a caller-supplied override for chains the
++    // WASM doesn't know (e.g. self-hosted Linea Sepolia). Both are plain JS objects.
++    const chain = chainConfig(chainId) ?? config?.chainConfigOverride;
+     if (!chain) {
+-        throw new Error(`Unsupported chain ID: ${chainId}`);
++        throw new Error(`Unsupported chain ID: ${chainId} (no WASM chainConfig and no chainConfigOverride)`);
++    }
++    if (!chainConfig(chainId) && config?.chainConfigOverride) {
++        console.log(`Using chainConfigOverride for chain ${chainId}`);
++    }
++    // POC: allow callers to skip scanning ancient (empty) history on RPC-only chains by raising
++    // the scan start. chainConfig() returns a plain JS object, so mutating it here is reflected
++    // in the ChainConfig handed to UtxoSyncer.rpc below.
++    if (config?.syncFromBlock !== undefined) {
++        console.log(`Overriding scan start block: ${chain.deploymentBlock} -> ${config.syncFromBlock}`);
++        chain.deploymentBlock = config.syncFromBlock;
+     }
+ 
+     const eip1193Provider = new EthereumProviderAdapter(host.provider);
+     const database = new DatabaseAdapter(chainId.toString(), host.storage);
+ 
+     console.log("Building Railgun provider");
++    //? Chains without a subsquid endpoint (e.g. Arbitrum Sepolia) sync UTXOs over RPC only.
++    //? ChainedSyncer calls each syncer's latest_block() un-caught, so including a subsquid
++    //? syncer with an empty endpoint would break sync — only add it when one is configured.
++    const useSubsquid = !!chain.subsquidEndpoint;
++    const syncers: UtxoSyncer[] = [];
++    if (useSubsquid) {
++        syncers.push(UtxoSyncer.subsquid(chain));
++    }
++    const rpcBatchDelayMs = config?.rpcBatchDelayMs === undefined ? undefined : BigInt(config.rpcBatchDelayMs);
++    syncers.push(
++        UtxoSyncer.rpc(chain, eip1193Provider, BigInt(config?.rpcBatchSize ?? 10), rpcBatchDelayMs)
++    );
+     let builder = new RailgunBuilder(chain, eip1193Provider)
+         .withDatabase(database)
+-        .withUtxoSyncer(
+-            UtxoSyncer.chained([
+-                UtxoSyncer.subsquid(chain),
+-                UtxoSyncer.rpc(chain, eip1193Provider, BigInt(config?.rpcBatchSize ?? 10))
+-            ])
+-        );
+-    if (config?.poi !== false) {
++        .withUtxoSyncer(UtxoSyncer.chained(syncers));
++    //? POI's TXID tree also syncs via subsquid, so POI requires a subsquid endpoint.
++    if (config?.poi !== false && useSubsquid) {
+         console.log("Enabling POI");
+         builder = builder.withPoi();
+     }
+@@ -288,6 +326,62 @@ export class RailgunPlugin implements RGInstance, RGBroadcaster {
+         return { __type: 'privateOperation', builder, nativeAmount, to };
+     }
+ 
++    /**
++     * Proves a prepared private operation (unshield/transfer) and returns the raw Railgun
++     * `transact()` calldata as `TxData`, so it can be SELF-BROADCAST by a funded EOA / the user's
++     * own account — instead of relayed through a Waku broadcaster via {@link broadcast}.
++     *
++     * Use this on chains where no Waku broadcaster exists (e.g. testnets): the proof is verified
++     * on-chain in `transact()`, so any sender can include it (they pay gas and, unlike the Waku
++     * path, are publicly linked to the tx — there is no broadcaster unlinkability).
++     *
++     * NOTE: for a native unshield the recipient receives the wrapped base token (WETH); the
++     * WETH.withdraw() unwrap tail that {@link broadcast} appends is not added here.
++     */
++    async buildPrivateOp(op: RGPrivateOperation): Promise<TxData> {
++        const tx = await this.provider.build(op.builder);
++        // pkg TxData has `value` as a 0x-hex string; the @kohaku-eth/provider TxData wants bigint
++        // (same conversion prepareRelayAdaptUnshield does).
++        return { to: tx.to, data: tx.data, value: BigInt(tx.value) };
++    }
++
++    /**
++     * Prepares a self-broadcastable Railgun RelayAdapt cross-contract unshield: unshields
++     * `unshield` (ERC20/WETH) into the RelayAdapt contract, runs `calls` atomically inside
++     * the RelayAdapt multicall, then re-shields the change back to this wallet's own 0zk.
++     *
++     * Returns `RelayAdapt.relay(...)` calldata as `TxData` to be sent by a funded EOA
++     * broadcaster (gas-only; the broadcaster never custodies the unshielded funds). Used by
++     * @kohaku-eth/train for the private source-chain deposit where no 4337 paymaster exists.
++     *
++     * `minGasLimit` is placed verbatim in `actionData.minGasLimit` (default 3_050_000, i.e.
++     * the railgun-community minimum 3_200_000 minus 150_000); the broadcast envelope gas
++     * limit must be at least the un-reduced minimum.
++     */
++    async prepareRelayAdaptUnshield(req: {
++        unshield: AssetAmount,
++        reshieldTo?: string,
++        calls: { to: `0x${string}`, value: bigint, data: `0x${string}` }[],
++        requireSuccess?: boolean,
++        minGasLimit?: bigint,
++    }): Promise<TxData> {
++        if (req.unshield.asset.__type !== 'erc20') {
++            throw new Error("RelayAdapt unshield currently supports ERC20 (e.g. WETH) only");
++        }
++        const asset = { type: "Erc20" as const, value: req.unshield.asset.contract };
++
++        const tx = await this.provider.prepareRelayAdaptUnshield(this.pool.primary, {
++            unshields: [{ asset, amount: req.unshield.amount }],
++            calls: req.calls.map((c) => ({ to: c.to, data: c.data, value: c.value })),
++            //? Re-shield the entire remaining balance (value 0) back to this wallet's 0zk.
++            reshields: [{ asset, amount: 0n }],
++            requireSuccess: req.requireSuccess ?? true,
++            minGasLimit: req.minGasLimit ?? 3_050_000n,
++        });
++
++        return { to: tx.to, data: tx.data, value: BigInt(tx.value) };
++    }
++
+     async prepareTransfer(token: AssetAmount, to: RailgunAddress): Promise<RGPrivateOperation> {
+         return this.prepareTransferMulti([token], to);
+     }
+diff --git a/crates/railgun-ts/sdk/signer-pool.ts b/crates/railgun-ts/sdk/signer-pool.ts
+index b88d4cb..362d55d 100644
+--- a/crates/railgun-ts/sdk/signer-pool.ts
++++ b/crates/railgun-ts/sdk/signer-pool.ts
+@@ -35,11 +35,23 @@ export class SignerPool {
+         provider: RailgunProvider,
+         tokens: AssetAmount<ERC20AssetId>[],
+     ): Promise<DrainEntry[]> {
+-        const remaining = new Map(tokens.map(t => [t.asset.contract, t.amount]));
++        // Mirror balance(): refresh the UTXO indexer + POI provider before reading SPENDABLE notes,
++        // otherwise drain can see a stale/POI-filtered view (notes counted by a synced balance()
++        // query but not yet spendable here) and throw "Insufficient balance" despite enough funds.
++        await provider.sync();
++
++        // Key by LOWERCASED contract: token contracts come in checksummed (getAddress) while
++        // provider.balance() returns them lowercased — an exact-case Map.get() misses, so drain
++        // would ignore real balances and throw "Insufficient balance" despite having funds.
++        const remaining = new Map(tokens.map(t => [t.asset.contract.toLowerCase(), t.amount]));
+         const entries: DrainEntry[] = [];
+ 
+         for (const signer of this.signers) {
+             const balances = await provider.balance(signer.address);
++            // eslint-disable-next-line no-console
++            console.log('[drain] signer', signer.address, 'spendable:',
++                balances.map((b: any) => [b[0]?.value ?? b[0]?.type, String(b[1])]),
++                '| need:', [...remaining].map(([k, v]) => [k, String(v)]));
+ 
+             for (const b of balances) {
+                 const asset = b[0];
+@@ -47,17 +59,22 @@ export class SignerPool {
+                 if (balance <= 0n) continue;
+                 if (asset.type !== "Erc20") continue;
+ 
+-                const need = remaining.get(asset.value);
++                const key = String(asset.value).toLowerCase();
++                const need = remaining.get(key);
+                 if (!need || need <= 0n) continue;
+ 
+                 const take = need < balance ? need : balance;
+                 entries.push({ signer, asset: asset, amount: take });
+-                remaining.set(asset.value, need - take);
++                remaining.set(key, need - take);
+             }
+         }
+ 
+         for (const [asset, amt] of remaining) {
+-            if (amt > 0n) throw new Error(`Insufficient balance for ${asset}`);
++            if (amt > 0n) {
++                // eslint-disable-next-line no-console
++                console.error('[drain] insufficient for', asset, '— still short', String(amt), 'wei after draining all signers');
++                throw new Error(`Insufficient balance for ${asset}`);
++            }
+         }
+ 
+         return entries;
+diff --git a/crates/railgun-ts/src/provider.rs b/crates/railgun-ts/src/provider.rs
+index 9ea68b7..e60db2b 100644
+--- a/crates/railgun-ts/src/provider.rs
++++ b/crates/railgun-ts/src/provider.rs
+@@ -1,9 +1,9 @@
+ use std::str::FromStr;
+ 
+-use alloy::primitives::Address;
++use alloy::primitives::{Address, Bytes, U256};
+ use eip_1193_provider::tx_data::TxData;
+ use railgun::{account::address::RailgunAddress, caip::AssetId, provider::RailgunProvider};
+-use serde::Serialize;
++use serde::{Deserialize, Serialize};
+ use tsify::Tsify;
+ use userop_kit::railgun::TailCall;
+ use userop_kit_ts::{bundler::JsBundler, signable_user_operation::JsSignableUserOperation};
+@@ -25,6 +25,44 @@ pub struct JsRailgunProvider {
+ #[serde(transparent)]
+ pub struct Balances(Vec<(AssetId, u128)>);
+ 
++/// An asset + amount for a RelayAdapt unshield/re-shield (amount `0` re-shields the
++/// entire remaining balance of that asset).
++#[derive(Tsify, Deserialize)]
++#[tsify(from_wasm_abi)]
++#[serde(rename_all = "camelCase")]
++pub struct JsAssetAmount {
++    pub asset: AssetId,
++    #[tsify(type = "bigint")]
++    pub amount: u128,
++}
++
++/// A cross-contract call executed by the RelayAdapt multicall (msg.sender == RelayAdapt).
++#[derive(Tsify, Deserialize)]
++#[tsify(from_wasm_abi)]
++#[serde(rename_all = "camelCase")]
++pub struct JsRelayCall {
++    #[tsify(type = "`0x${string}`")]
++    pub to: Address,
++    #[tsify(type = "`0x${string}`")]
++    pub data: Bytes,
++    #[tsify(type = "bigint")]
++    pub value: u128,
++}
++
++/// Request for `prepareRelayAdaptUnshield`. `minGasLimit` is placed verbatim in
++/// `actionData.minGasLimit` (use the reduced value, e.g. 3_050_000).
++#[derive(Tsify, Deserialize)]
++#[tsify(from_wasm_abi)]
++#[serde(rename_all = "camelCase")]
++pub struct RelayAdaptUnshieldRequest {
++    pub unshields: Vec<JsAssetAmount>,
++    pub calls: Vec<JsRelayCall>,
++    pub reshields: Vec<JsAssetAmount>,
++    pub require_success: bool,
++    #[tsify(type = "bigint")]
++    pub min_gas_limit: u128,
++}
++
+ impl JsRailgunProvider {
+     pub fn new(inner: RailgunProvider) -> Self {
+         Self { inner }
+@@ -122,4 +160,42 @@ impl JsRailgunProvider {
+             .map_err(|e| JsError::new(&e.to_string()))?;
+         Ok(JsSignableUserOperation::new(signable))
+     }
++
++    /// Prepares a self-broadcastable RelayAdapt cross-contract unshield: unshields to the
++    /// RelayAdapt contract, runs `calls`, then re-shields `reshields` back to `from`'s own
++    /// 0zk address. Returns `RelayAdapt.relay(...)` calldata as a `TxData` for a funded EOA
++    /// broadcaster (the broadcaster pays gas but never custodies the funds).
++    #[wasm_bindgen(js_name = "prepareRelayAdaptUnshield")]
++    pub async fn prepare_relay_adapt_unshield(
++        &mut self,
++        from: &JsRailgunSigner,
++        req: RelayAdaptUnshieldRequest,
++    ) -> Result<TxData, JsError> {
++        let reshield_recipient = from.address();
++        let unshields = req.unshields.into_iter().map(|a| (a.asset, a.amount)).collect();
++        let user_calls = req
++            .calls
++            .into_iter()
++            .map(|c| (c.to, c.data, U256::from(c.value)))
++            .collect();
++        let reshields = req
++            .reshields
++            .into_iter()
++            .map(|a| (reshield_recipient.clone(), a.asset, a.amount))
++            .collect();
++        let mut rng = rand::rng();
++
++        self.inner
++            .prepare_relay_adapt_unshield(
++                from.inner(),
++                unshields,
++                user_calls,
++                reshields,
++                req.require_success,
++                req.min_gas_limit,
++                &mut rng,
++            )
++            .await
++            .map_err(|e| JsError::new(&e.to_string()))
++    }
+ }
+diff --git a/crates/railgun-ts/src/utxo_syncer.rs b/crates/railgun-ts/src/utxo_syncer.rs
+index b6cd290..5a63ad0 100644
+--- a/crates/railgun-ts/src/utxo_syncer.rs
++++ b/crates/railgun-ts/src/utxo_syncer.rs
+@@ -26,11 +26,17 @@ impl JsUtxoSyncer {
+         chain: &ChainConfig,
+         provider: JsEip1193Provider,
+         #[wasm_bindgen(js_name = "batchSize")] batch_size: u64,
++        #[wasm_bindgen(js_name = "batchDelayMs")] batch_delay_ms: Option<u64>,
+     ) -> Self {
++        let mut syncer =
++            RpcSyncer::new(chain.clone(), Arc::new(provider)).with_batch_size(batch_size);
++        // RPC-only chains (no subsquid) sync the full tree over RPC; allow tuning the inter-batch
++        // delay down from the 1000ms default so a from-deployment sync is feasible.
++        if let Some(ms) = batch_delay_ms {
++            syncer = syncer.with_batch_delay(std::time::Duration::from_millis(ms));
++        }
+         Self {
+-            inner: Arc::new(
+-                RpcSyncer::new(chain.clone(), Arc::new(provider)).with_batch_size(batch_size),
+-            ),
++            inner: Arc::new(syncer),
+         }
+     }
+ 
+diff --git a/crates/railgun/src/abis/railgun.rs b/crates/railgun/src/abis/railgun.rs
+index ea37168..54b087c 100644
+--- a/crates/railgun/src/abis/railgun.rs
++++ b/crates/railgun/src/abis/railgun.rs
+@@ -3,7 +3,7 @@
+ //! <https://github.com/Railgun-Privacy/contract/blob/9ec09123eb140fdaaf3a5ff1f29d634c353630cd/contracts/logic/Globals.sol>
+ 
+ use alloy::{
+-    primitives::{Address, ChainId, FixedBytes, aliases::U72, utils::keccak256_cached},
++    primitives::{Address, ChainId, FixedBytes, aliases::U72, keccak256, utils::keccak256_cached},
+     sol,
+     sol_types::SolValue,
+ };
+@@ -288,19 +288,50 @@ sol! {
+         G1Point c;
+     }
+ 
+-    /// RelayAdapt: native wrap + shield entrypoint (see Railgun `RelayAdapt.json` ABI).
++    /// RelayAdapt: native wrap + shield + cross-contract `relay` entrypoint (see Railgun `RelayAdapt.json` ABI).
+     contract RelayAdapt {
+         struct Call {
+             address to;
+             bytes data;
+             uint256 value;
+         }
++        struct ActionData {
++            bytes31 random;
++            bool requireSuccess;
++            uint256 minGasLimit;
++            Call[] calls;
++        }
+         function multicall(bool _requireSuccess, Call[] calldata _calls) external payable;
+         function wrapBase(uint256 _amount) external;
+         function shield(ShieldRequest[] calldata _shieldRequests) external;
++        function relay(Transaction[] calldata _transactions, ActionData calldata _actionData) external payable;
+     }
+ }
+ 
++/// Computes the Railgun RelayAdapt `adaptParams`, byte-for-byte identical to
++/// railgun-community's `RelayAdaptHelper.getRelayAdaptParams`:
++///
++/// ```text
++/// keccak256(abi.encode(bytes32[][] nullifiers, uint256 transactionsLength, ActionData actionData))
++/// ```
++///
++/// The result is bound into each transaction's `BoundParams.adaptParams`; the on-chain
++/// RelayAdapt verifies it matches `getAdaptParams(transactions, actionData)`, so the proof
++/// commits to exactly these cross-contract `calls` (MITM protection).
++pub fn get_relay_adapt_params(
++    nullifiers_per_tx: Vec<Vec<FixedBytes<32>>>,
++    transactions_len: usize,
++    action_data: RelayAdapt::ActionData,
++) -> FixedBytes<32> {
++    let encoded = (
++        nullifiers_per_tx,
++        U256::from(transactions_len),
++        action_data,
++    )
++        .abi_encode_params();
++    keccak256(&encoded)
++}
++
+ impl From<ShieldCiphertext> for Ciphertext {
+     fn from(c: ShieldCiphertext) -> Self {
+         let iv = c.encryptedBundle[0][..16].try_into().unwrap();
+@@ -407,3 +438,93 @@ mod tests {
+         insta::assert_debug_snapshot!(ciphertext);
+     }
+ }
++
++#[cfg(all(test, native))]
++mod relay_adapt_tests {
++    use alloy::primitives::{FixedBytes, U256, address, b256, bytes};
++
++    use crate::abis::railgun::{RelayAdapt, get_relay_adapt_params};
++
++    /// Reference vector generated from railgun-community's
++    /// `RelayAdaptHelper.getRelayAdaptParams` (@railgun-community/engine 10.x):
++    ///   nullifiers     = [[0x01*32, 0x02*32]]
++    ///   random         = 0xa1*31
++    ///   requireSuccess = true
++    ///   minGasLimit    = 7
++    ///   calls          = [{ to: 0xaa*20, data: 0x1234, value: 5 }]
++    #[test]
++    fn test_get_relay_adapt_params_matches_railgun_community() {
++        let nullifiers = vec![vec![
++            FixedBytes::<32>::from([0x01u8; 32]),
++            FixedBytes::<32>::from([0x02u8; 32]),
++        ]];
++        let action_data = RelayAdapt::ActionData {
++            random: FixedBytes::<31>::from([0xa1u8; 31]),
++            requireSuccess: true,
++            minGasLimit: U256::from(7),
++            calls: vec![RelayAdapt::Call {
++                to: address!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
++                data: bytes!("0x1234"),
++                value: U256::from(5),
++            }],
++        };
++
++        let got = get_relay_adapt_params(nullifiers, 1, action_data);
++        let expected = b256!("0xe9ceb897a2930ce01a168d006524fe69a0fffc1573d415caabb88aeec573ed05");
++        assert_eq!(got, expected);
++    }
++
++    /// Cross-contract reference vectors (railgun-community RelayAdapt V2 path):
++    /// 2 ordered calls (user call + a representative relay-shield call), random 0xa1*31,
++    /// requireSuccess true. Verifies: (1) the multi-call hash, (2) that the REDUCED
++    /// minGasLimit (3_200_000-150_000) differs from the un-reduced value, (3) multi-tx
++    /// nullifier arrays. Generated from RelayAdaptHelper.getRelayAdaptParams.
++    #[test]
++    fn test_cross_contract_adapt_params_vectors() {
++        let calls = vec![
++            RelayAdapt::Call {
++                to: address!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
++                data: bytes!("0x1234"),
++                value: U256::from(5),
++            },
++            RelayAdapt::Call {
++                to: address!("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
++                data: bytes!("0xcdcdcdcdcdcdcdcd"),
++                value: U256::ZERO,
++            },
++        ];
++        let action = |min_gas: u64| RelayAdapt::ActionData {
++            random: FixedBytes::<31>::from([0xa1u8; 31]),
++            requireSuccess: true,
++            minGasLimit: U256::from(min_gas),
++            calls: calls.clone(),
++        };
++        let nulls1 = vec![vec![
++            FixedBytes::<32>::from([0x01u8; 32]),
++            FixedBytes::<32>::from([0x02u8; 32]),
++        ]];
++
++        // 1 transaction, REDUCED minGasLimit (3_200_000 - 150_000 = 3_050_000).
++        assert_eq!(
++            get_relay_adapt_params(nulls1.clone(), 1, action(3_050_000)),
++            b256!("0x48f86d15f4bf78f3cf52c4c96ef4f0ab0ed0e874fbf9df34ffa53c1ebdb188ca"),
++        );
++        // Same inputs but the UN-reduced minGasLimit must hash differently.
++        assert_eq!(
++            get_relay_adapt_params(nulls1, 1, action(3_200_000)),
++            b256!("0xefe2a97933de1734c33382f4a61c3f1d0e640f9adde70e80131f25eb798e4a7a"),
++        );
++        // 2 transactions (nullifiers is bytes32[][], one inner array per transaction).
++        let nulls2 = vec![
++            vec![
++                FixedBytes::<32>::from([0x01u8; 32]),
++                FixedBytes::<32>::from([0x02u8; 32]),
++            ],
++            vec![FixedBytes::<32>::from([0x03u8; 32])],
++        ];
++        assert_eq!(
++            get_relay_adapt_params(nulls2, 2, action(3_050_000)),
++            b256!("0x9d12039f367fdbcdbe7faeb9693a5c1218b3ce73c973217b54378db3b8b8a3fb"),
++        );
++    }
++}
+diff --git a/crates/railgun/src/chain_config.rs b/crates/railgun/src/chain_config.rs
+index 701499a..e4c4ace 100644
+--- a/crates/railgun/src/chain_config.rs
++++ b/crates/railgun/src/chain_config.rs
+@@ -84,6 +84,7 @@ impl ChainConfig {
+         match chain_id {
+             c if c == Self::mainnet().id => Some(Self::mainnet()),
+             c if c == Self::sepolia().id => Some(Self::sepolia()),
++            c if c == Self::arbitrum_sepolia().id => Some(Self::arbitrum_sepolia()),
+             _ => None,
+         }
+     }
+@@ -117,4 +118,41 @@ impl ChainConfig {
+             &["efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88"],
+         )
+     }
++
++    /// Arbitrum Sepolia (chain 421614) — the Train bridge's source chain.
++    ///
++    /// This is a self-hosted Railgun testnet deployment with NO subsquid indexer, so the
++    /// `subsquid_endpoint` is empty: `createRailgunPlugin` falls back to RPC-only UTXO sync
++    /// and disables POI (its TXID tree also syncs via subsquid). Addresses verified on-chain;
++    /// `deployment_block` is sourced from the POC `.env` (confirm the proxy creation block).
++    pub fn arbitrum_sepolia() -> Self {
++        Self::new(
++            421614,
++            address!("0x9Bfa29dC6cA794b8A49bC928EB4F5bBD80CD5Ab9"),
++            25,
++            address!("0x4B24c032569A45266F057EcE1Fd189a619D58ce6"),
++            address!("0x980B62Da83eFf3D4576C647993b0c1D7faf17c73"),
++            271453983,
++            0,
++            "", // No Arbitrum-Sepolia subsquid → RPC-only sync.
++            "", // POI disabled on this testnet.
++            Vec::<&str>::new(),
++        )
++    }
++}
++
++#[cfg(all(test, native))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn arbitrum_sepolia_is_registered_rpc_only() {
++        let chain = ChainConfig::from_chain_id(421614).expect("Arbitrum Sepolia must be registered");
++        assert_eq!(chain.id, 421614);
++        assert_eq!(chain.unshield_fee_bps, 25);
++        assert_eq!(chain.subsquid_endpoint, ""); // RPC-only (no subsquid)
++        assert!(chain.list_keys.is_empty()); // POI disabled
++        // Scope is Arbitrum Sepolia only; mainnet Arbitrum (42161) is NOT registered.
++        assert!(ChainConfig::from_chain_id(42161).is_none());
++    }
+ }
+diff --git a/crates/railgun/src/provider.rs b/crates/railgun/src/provider.rs
+index c301fe2..c7bf8bc 100644
+--- a/crates/railgun/src/provider.rs
++++ b/crates/railgun/src/provider.rs
+@@ -1,10 +1,11 @@
+ use std::{collections::HashMap, sync::Arc};
+ 
+ use alloy::{
+-    primitives::{Address, Bytes, aliases::U192},
++    primitives::{Address, Bytes, FixedBytes, U256, aliases::U192},
+     sol_types::SolCall,
+ };
+ use eip_1193_provider::provider::{Eip1193Error, Eip1193Provider};
++use eip_1193_provider::tx_data::TxData;
+ use rand::Rng;
+ use serde::Serialize;
+ use thiserror::Error;
+@@ -17,14 +18,14 @@ use userop_kit::{
+ };
+ 
+ use crate::{
+-    abis::railgun::RailgunSmartWallet,
++    abis::railgun::{RailgunSmartWallet, RelayAdapt, ShieldRequest, get_relay_adapt_params},
+     account::{address::RailgunAddress, signer::RailgunSigner},
+     caip::AssetId,
+     chain_config::ChainConfig,
+     circuit::groth16_prover::Groth16Prover,
+     crypto::keys::{ByteKey, MasterPublicKey, ViewingPublicKey},
+     indexer::utxo_indexer::{UtxoIndexer, UtxoIndexerError},
+-    note::{Note, utxo::UtxoNote},
++    note::{Note, encrypt::encrypt_shield, utxo::UtxoNote},
+     poi::{
+         provider::{PoiProvider, PoiProviderError},
+         types::PoiStatus,
+@@ -290,6 +291,111 @@ impl RailgunProvider {
+         ))));
+     }
+ 
++    /// Prepares a self-broadcastable RelayAdapt cross-contract unshield.
++    ///
++    /// Unshields each `(asset, value)` from `from` to the RelayAdapt contract, runs
++    /// `user_calls` inside the RelayAdapt multicall (msg.sender == RelayAdapt), then
++    /// re-shields `reshields` back into the pool (use `value = 0` to re-shield the entire
++    /// remaining balance of that token). Returns calldata for
++    /// `RelayAdapt.relay(transactions, actionData)`, to be broadcast by a funded EOA — the
++    /// broadcaster pays gas but never custodies the unshielded funds.
++    ///
++    /// `min_gas_limit` is the value placed verbatim in `actionData.minGasLimit`
++    /// (railgun-community uses the requested minimum minus 150_000, e.g. 3_050_000 by
++    /// default); the broadcast envelope `gasLimit` must be at least the un-reduced minimum
++    /// (e.g. 3_200_000). The same `actionData` instance is used for both the bound
++    /// `adaptParams` and the final `relay` calldata, satisfying the on-chain MITM check.
++    pub async fn prepare_relay_adapt_unshield<R: Rng>(
++        &mut self,
++        from: Arc<dyn RailgunSigner>,
++        unshields: Vec<(AssetId, u128)>,
++        user_calls: Vec<(Address, Bytes, U256)>,
++        reshields: Vec<(RailgunAddress, AssetId, u128)>,
++        require_success: bool,
++        min_gas_limit: u128,
++        rng: &mut R,
++    ) -> Result<TxData, RailgunProviderError> {
++        let relay = self.chain.relay_adapt_contract;
++
++        // (a) Build the unshield operations to the RelayAdapt contract (unproved).
++        let mut builder = self.transact();
++        for (asset, value) in &unshields {
++            builder = builder.unshield(from.clone(), relay, asset.clone(), *value)?;
++        }
++        let in_notes = self.all_unspent().await;
++        let operations = builder.build_operations(&in_notes, rng)?;
++
++        // (b) Per-operation nullifiers (pre-proof), in operation order -> bytes32[][].
++        // Must align with each on-chain Transaction.nullifiers (same note.nullifier, same order).
++        let nullifiers_per_tx: Vec<Vec<FixedBytes<32>>> = operations
++            .iter()
++            .map(|op| {
++                op.in_notes()
++                    .iter()
++                    .map(|n| FixedBytes::<32>::from(n.nullifier.to_be_bytes::<32>()))
++                    .collect()
++            })
++            .collect();
++
++        // (c) Re-shield requests, appended as a single RelayAdapt.shield call AFTER the user calls.
++        let shield_requests = reshields
++            .into_iter()
++            .map(|(recipient, asset, value)| encrypt_shield(recipient, asset, value, rng))
++            .collect::<Result<Vec<ShieldRequest>, _>>()
++            .map_err(TransactionBuilderError::Encryption)?;
++
++        let mut calls: Vec<RelayAdapt::Call> = user_calls
++            .into_iter()
++            .map(|(to, data, value)| RelayAdapt::Call { to, data, value })
++            .collect();
++        if !shield_requests.is_empty() {
++            calls.push(RelayAdapt::Call {
++                to: relay,
++                data: RelayAdapt::shieldCall {
++                    _shieldRequests: shield_requests,
++                }
++                .abi_encode()
++                .into(),
++                value: U256::ZERO,
++            });
++        }
++
++        // (d) ActionData + adaptParams. The SAME action_data feeds the hash and the relay calldata.
++        let mut random = [0u8; 31];
++        rng.fill(&mut random[..]);
++        let action_data = RelayAdapt::ActionData {
++            random: FixedBytes::<31>::from(random),
++            requireSuccess: require_success,
++            minGasLimit: U256::from(min_gas_limit),
++            calls,
++        };
++        let adapt_params =
++            get_relay_adapt_params(nullifiers_per_tx, operations.len(), action_data.clone());
++
++        // (e) Prove each operation with the RelayAdapt adapt params bound into BoundParams.
++        let proved = TransactionBuilder::prove(
++            &self.prover,
++            &self.utxo_indexer.utxo_trees,
++            self.chain.id,
++            &operations,
++            Some((relay, adapt_params)),
++            rng,
++        )
++        .await?;
++        if let Some(poi_provider) = &mut self.poi_provider {
++            poi_provider.register_ops(&proved).await?;
++        }
++
++        // (f) Assemble RelayAdapt.relay(transactions, actionData) -> self-broadcastable TxData.
++        let transactions = proved.iter().map(|op| op.transaction.clone()).collect();
++        let calldata = RelayAdapt::relayCall {
++            _transactions: transactions,
++            _actionData: action_data,
++        }
++        .abi_encode();
++        Ok(TxData::new(relay, calldata.into(), U256::ZERO))
++    }
++
+     async fn all_unspent(&mut self) -> Vec<UtxoNote> {
+         let addresses = self.utxo_indexer.registered();
+         let mut all_notes = Vec::new();
+diff --git a/crates/railgun/src/transact/transaction_builder.rs b/crates/railgun/src/transact/transaction_builder.rs
+index 9382e40..db388a0 100644
+--- a/crates/railgun/src/transact/transaction_builder.rs
++++ b/crates/railgun/src/transact/transaction_builder.rs
+@@ -19,7 +19,7 @@ use std::{
+     sync::Arc,
+ };
+ 
+-use alloy::primitives::{Address, U256};
++use alloy::primitives::{Address, FixedBytes, U256};
+ use rand::Rng;
+ use thiserror::Error;
+ use tracing::info;
+@@ -155,15 +155,16 @@ impl TransactionBuilder {
+         Ok(self)
+     }
+ 
+-    /// Builds and proves a set of operations for railgun, without packaging into a transaction.
+-    pub(crate) async fn build<R: Rng>(
++    /// Builds (groups intents + selects notes + verifies) the UNPROVED operations.
++    ///
++    /// Split out so callers (e.g. the RelayAdapt cross-contract path) can inspect the
++    /// operations' nullifiers before proving, since `adaptParams` must be computed
++    /// from the nullifiers and bound into each operation's proof.
++    pub(crate) fn build_operations<R: Rng>(
+         &self,
+-        prover: &Groth16Prover,
+-        chain_id: u64,
+         in_notes: &[UtxoNote],
+-        utxo_trees: &BTreeMap<u32, UtxoMerkleTree>,
+         rng: &mut R,
+-    ) -> Result<Vec<ProvedOperation>, TransactionBuilderError> {
++    ) -> Result<Vec<Operation>, TransactionBuilderError> {
+         let groups = self.group_intents();
+         let operations = build_groups(in_notes, groups, rng)?;
+ 
+@@ -171,8 +172,33 @@ impl TransactionBuilder {
+             op.verify()?;
+         }
+ 
+-        let proved = prove_operations(prover, utxo_trees, chain_id, &operations, rng).await?;
+-        Ok(proved)
++        Ok(operations)
++    }
++
++    /// Proves a set of operations, optionally binding a RelayAdapt
++    /// `(adapt_contract, adapt_params)` into each operation's `BoundParams`.
++    pub(crate) async fn prove<R: Rng>(
++        prover: &Groth16Prover,
++        utxo_trees: &BTreeMap<u32, UtxoMerkleTree>,
++        chain_id: u64,
++        operations: &[Operation],
++        adapt: Option<(Address, FixedBytes<32>)>,
++        rng: &mut R,
++    ) -> Result<Vec<ProvedOperation>, TransactionBuilderError> {
++        prove_operations(prover, utxo_trees, chain_id, operations, adapt, rng).await
++    }
++
++    /// Builds and proves a set of operations for railgun, without packaging into a transaction.
++    pub(crate) async fn build<R: Rng>(
++        &self,
++        prover: &Groth16Prover,
++        chain_id: u64,
++        in_notes: &[UtxoNote],
++        utxo_trees: &BTreeMap<u32, UtxoMerkleTree>,
++        rng: &mut R,
++    ) -> Result<Vec<ProvedOperation>, TransactionBuilderError> {
++        let operations = self.build_operations(in_notes, rng)?;
++        prove_operations(prover, utxo_trees, chain_id, &operations, None, rng).await
+     }
+ 
+     /// Group intents with the following rules:
+@@ -382,6 +408,7 @@ async fn prove_operations(
+     utxo_trees: &BTreeMap<u32, UtxoMerkleTree>,
+     chain_id: u64,
+     operations: &[Operation],
++    adapt: Option<(Address, FixedBytes<32>)>,
+     rng: &mut impl Rng,
+ ) -> Result<Vec<ProvedOperation>, TransactionBuilderError> {
+     let mut proved = Vec::new();
+@@ -390,7 +417,7 @@ async fn prove_operations(
+         let Some(utxo_tree) = utxo_trees.get(&tree) else {
+             return Err(TransactionBuilderError::MissingTree(tree));
+         };
+-        let proved_op = prove_operation(prover, utxo_tree, chain_id, op, rng).await?;
++        let proved_op = prove_operation(prover, utxo_tree, chain_id, op, adapt, rng).await?;
+         proved.push(proved_op);
+     }
+     Ok(proved)
+@@ -401,6 +428,7 @@ async fn prove_operation(
+     utxo_tree: &UtxoMerkleTree,
+     chain_id: u64,
+     operation: &Operation,
++    adapt: Option<(Address, FixedBytes<32>)>,
+     rng: &mut impl Rng,
+ ) -> Result<ProvedOperation, TransactionBuilderError> {
+     info!("Constructing circuit inputs");
+@@ -414,15 +442,18 @@ async fn prove_operation(
+         .map(|n| n.encrypt(rng))
+         .collect::<Result<_, _>>()?;
+ 
+-    //? min_gas_price, adapt_contract, and adapt_input are all vestigial fields for
+-    //? railgun relayers.
++    //? min_gas_price is vestigial for railgun relayers. adapt_contract/adapt_params are
++    //? zero for plain transact/unshield, and set to the RelayAdapt address + the
++    //? `getRelayAdaptParams` hash for RelayAdapt cross-contract calls (binds the proof to
++    //? exactly those calls, the on-chain MITM protection).
++    let (adapt_contract, adapt_params) = adapt.unwrap_or((Address::ZERO, FixedBytes::<32>::ZERO));
+     let bound_params = abis::railgun::BoundParams::new(
+         utxo_tree.number() as u16,
+         0,
+         unshield_type,
+         chain_id,
+-        Address::ZERO,
+-        &[0u8; 32],
++        adapt_contract,
++        &adapt_params.0,
+         commitment_ciphertexts,
+     );
+ 
